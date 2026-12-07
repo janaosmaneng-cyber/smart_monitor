@@ -35,7 +35,14 @@ class SmartHomeController extends ChangeNotifier {
   final List<BluetoothDevice> pairedDevices = [];
 
   // Live state
-  double? temperatureC;
+  // LM35 works from -55 to +150 C. Anything outside that is a wiring or
+  // ADC fault (e.g. a floating pin reads full scale = 330.0), not a temperature.
+  static const double minValidC = -55;
+  static const double maxValidC = 150;
+
+  double? temperatureC; // last VALID reading
+  double? invalidReading; // last out-of-range value, for the error message
+  bool sensorError = false;
   DateTime? temperatureTime;
   bool alarmActive = false;
   int temperatureLimit = 30;
@@ -45,8 +52,10 @@ class SmartHomeController extends ChangeNotifier {
 
   final List<DoorEvent> doorLog = []; // newest first
 
+  /// True when the alert banner should show. Ignored while the sensor is faulty.
   bool get overLimit =>
-      alarmActive || (temperatureC != null && temperatureC! > temperatureLimit);
+      !sensorError &&
+      (alarmActive || (temperatureC != null && temperatureC! > temperatureLimit));
 
   Future<void> initialize() async {
     final prefs = await SharedPreferences.getInstance();
@@ -182,8 +191,16 @@ class SmartHomeController extends ChangeNotifier {
     if (line.startsWith('TEMP:')) {
       final v = double.tryParse(line.substring(5).trim());
       if (v != null) {
-        temperatureC = v;
         temperatureTime = DateTime.now();
+        if (v >= minValidC && v <= maxValidC) {
+          temperatureC = v;
+          invalidReading = null;
+          sensorError = false;
+        } else {
+          temperatureC = null;
+          invalidReading = v;
+          sensorError = true;
+        }
       }
     } else if (line == 'ALARM:1') {
       alarmActive = true;

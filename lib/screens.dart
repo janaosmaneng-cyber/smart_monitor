@@ -200,7 +200,8 @@ class _HomeScreenState extends State<HomeScreen> {
         child: AnimatedBuilder(
           animation: c,
           builder: (context, _) => ListView(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
             children: [
               _header(),
               const SizedBox(height: 14),
@@ -212,7 +213,8 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(height: 14),
               _temperatureCard(),
               const SizedBox(height: 14),
-              Row(
+              IntrinsicHeight(
+                child: Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Expanded(
@@ -239,6 +241,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ),
                 ],
+                ),
               ),
               const SizedBox(height: 14),
               _doorCard(),
@@ -371,7 +374,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, color: kOrangeDark)),
                 SizedBox(height: 2),
                 Text('Room temperature is above your set limit',
-                    style: TextStyle(fontSize: 14.5, color: kNavy)),
+                    style: TextStyle(fontSize: 14, color: kNavy)),
               ],
             ),
           ),
@@ -405,12 +408,18 @@ class _HomeScreenState extends State<HomeScreen> {
                       fit: BoxFit.scaleDown,
                       child: Text(
                         t == null ? '--.- °C' : '${t.toStringAsFixed(1)} °C',
-                        style: const TextStyle(fontSize: 40, fontWeight: FontWeight.w800, color: kNavy),
+                        style: const TextStyle(fontSize: 36, fontWeight: FontWeight.w800, color: kNavy),
                       ),
                     ),
-                    const Text('Room temperature', style: TextStyle(fontSize: 15, color: kNavy)),
-                    Text(updatedText(c.temperatureTime),
-                        style: const TextStyle(fontSize: 13, color: kMuted)),
+                    const Text('Room temperature', style: TextStyle(fontSize: 14, color: kNavy)),
+                    if (c.sensorError)
+                      Text(
+                        'Sensor error (${c.invalidReading?.toStringAsFixed(1)}). Check LM35 wiring',
+                        style: const TextStyle(fontSize: 12, color: kRed, fontWeight: FontWeight.w600),
+                      )
+                    else
+                      Text(updatedText(c.temperatureTime),
+                          style: const TextStyle(fontSize: 13, color: kMuted)),
                   ],
                 ),
               ),
@@ -418,8 +427,8 @@ class _HomeScreenState extends State<HomeScreen> {
               GestureDetector(
                 onTap: _editLimit,
                 child: Container(
-                  width: 112,
-                  padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+                  width: 104,
+                  padding: const EdgeInsets.fromLTRB(10, 10, 8, 10),
                   decoration: BoxDecoration(
                     color: const Color(0xFFEEF1F7),
                     borderRadius: BorderRadius.circular(14),
@@ -515,9 +524,12 @@ class _HomeScreenState extends State<HomeScreen> {
           const SizedBox(width: 14),
           const _VDivider(height: 52),
           const SizedBox(width: 14),
-          const Text('Front door',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: kNavy)),
-          const Spacer(),
+          const Expanded(
+            child: Text('Front door',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: kNavy)),
+          ),
           Container(
             width: 14,
             height: 14,
@@ -529,7 +541,7 @@ class _HomeScreenState extends State<HomeScreen> {
             decoration: BoxDecoration(color: soft, borderRadius: BorderRadius.circular(12)),
             child: Text(unknown ? 'UNKNOWN' : state,
                 style: TextStyle(
-                    fontSize: 18,
+                    fontSize: 16,
                     fontWeight: FontWeight.w800,
                     color: unknown ? kMuted : (open ? kOrangeDark : const Color(0xFF0B6B35)))),
           ),

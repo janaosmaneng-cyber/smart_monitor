@@ -1,4 +1,3 @@
-cat <<'EOF' > setup.py
 from pathlib import Path
 import re
 
@@ -107,4 +106,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-EOF

@@ -1,22 +1,19 @@
 name: smart_monitor
-description: Smart temperature and door monitor for TM4C123 over Bluetooth.
-publish_to: 'none'
+description: AI-assisted real-time Smart Monitor Flutter client for temperature alarm and debounced door telemetry.
+publish_to: "none"
 version: 1.0.0+1
 
 environment:
-  sdk: '>=3.3.0 <4.0.0'
+  sdk: ">=3.3.0 <4.0.0"
 
 dependencies:
   flutter:
     sdk: flutter
+  cupertino_icons: ^1.0.8
   flutter_bluetooth_serial: ^0.4.0
   permission_handler: ^11.3.1
-  sqflite: ^2.3.3
-  path: ^1.9.0
-  shared_preferences: ^2.2.3
-  crypto: ^3.0.3
-  fl_chart: ^0.69.0
-  intl: ^0.19.0
+  shared_preferences: ^2.3.3
+  http: ^1.2.2
 
 dev_dependencies:
   flutter_test:

@@ -1,323 +1,384 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
-import 'dart:typed_data';
-
-import 'package:crypto/crypto.dart';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_bluetooth_serial/flutter_bluetooth_serial.dart';
-import 'package:path/path.dart' as p;
+import 'package:http/http.dart' as http;
+import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:sqflite/sqflite.dart';
 
-final AppState app = AppState();
+class TelemetryReading {
+  final DateTime timestamp;
+  final double? temperatureC;
+  final bool? alarmActive;
+  final String? doorState; // 'OPEN' or 'CLOSED'
+  final String rawLine;
 
-class Reading {
-  final DateTime t;
-  final double v;
-  Reading(this.t, this.v);
+  TelemetryReading({
+    required this.timestamp,
+    this.temperatureC,
+    this.alarmActive,
+    this.doorState,
+    required this.rawLine,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'timestamp': timestamp.toIso8601String(),
+        'temperatureC': temperatureC,
+        'alarmActive': alarmActive,
+        'doorState': doorState,
+        'rawLine': rawLine,
+      };
+
+  factory TelemetryReading.fromJson(Map<String, dynamic> json) => TelemetryReading(
+        timestamp: DateTime.tryParse(json['timestamp'] ?? '') ?? DateTime.now(),
+        temperatureC: (json['temperatureC'] as num?)?.toDouble(),
+        alarmActive: json['alarmActive'] as bool?,
+        doorState: json['doorState'] as String?,
+        rawLine: json['rawLine'] as String? ?? '',
+      );
 }
 
-class LogEvent {
-  final DateTime t;
-  final String type, text;
-  LogEvent(this.t, this.type, this.text);
+class AiDiagnosticReport {
+  final String riskLevel; // 'NORMAL', 'WARNING', 'CRITICAL'
+  final String summary;
+  final double predictedTempNextMin;
+  final List<String> recommendations;
+
+  AiDiagnosticReport({
+    required this.riskLevel,
+    required this.summary,
+    required this.predictedTempNextMin,
+    required this.recommendations,
+  });
 }
 
-class Insight {
-  final String title, body;
-  final IconData icon;
-  final int level; // 0 info, 1 warning, 2 danger
-  Insight(this.title, this.body, this.icon, this.level);
-}
+class SmartMonitorController extends ChangeNotifier {
+  static const _prefsHistoryKey = 'smart_monitor_history_v1';
+  static const _prefsLimitKey = 'smart_monitor_temp_limit_v1';
+  static const _prefsApiUrlKey = 'smart_monitor_api_url_v1';
+  static const _prefsAuthUserKey = 'smart_monitor_auth_user_v1';
 
-// ---------------- Authentication (local, salted SHA-256) ----------------
-class Auth {
-  late SharedPreferences _p;
-  String? user;
+  BluetoothConnection? _connection;
+  StreamSubscription<Uint8List>? _inputSub;
+  String _rxBuffer = '';
 
-  Future<void> init() async {
-    _p = await SharedPreferences.getInstance();
-    user = _p.getString('session');
+  bool isAuthenticated = false;
+  String currentUser = '';
+  bool isConnecting = false;
+  bool isConnected = false;
+  String? connectedDeviceName;
+  String? connectedDeviceAddress;
+  String systemStatus = 'WAITING FOR SYSTEM:READY';
+
+  double? latestTemperatureC;
+  bool alarmActive = false;
+  String doorState = 'UNKNOWN';
+  double temperatureLimitC = 30.0;
+  String cloudApiUrl = '';
+
+  final List<TelemetryReading> history = [];
+  final List<BluetoothDevice> pairedDevices = [];
+
+  Future<void> initialize() async {
+    final prefs = await SharedPreferences.getInstance();
+    currentUser = prefs.getString(_prefsAuthUserKey) ?? '';
+    isAuthenticated = currentUser.isNotEmpty;
+    temperatureLimitC = prefs.getDouble(_prefsLimitKey) ?? 30.0;
+    cloudApiUrl = prefs.getString(_prefsApiUrlKey) ?? '';
+
+    final rawList = prefs.getStringList(_prefsHistoryKey) ?? [];
+    history
+      ..clear()
+      ..addAll(
+        rawList.map((item) {
+          try {
+            return TelemetryReading.fromJson(jsonDecode(item) as Map<String, dynamic>);
+          } catch (_) {
+            return TelemetryReading(
+              timestamp: DateTime.now(),
+              rawLine: item,
+            );
+          }
+        }),
+      );
+    for (final item in history.reversed) {
+      if (item.temperatureC != null) {
+        latestTemperatureC = item.temperatureC;
+        break;
+      }
+    }
+    notifyListeners();
   }
 
-  String _hash(String pw, String salt) =>
-      sha256.convert(utf8.encode('$salt:$pw')).toString();
-
-  Future<String?> register(String name, String pw) async {
-    final u = name.trim().toLowerCase();
-    if (u.length < 3) return 'Username must be at least 3 characters';
-    if (pw.length < 6) return 'Password must be at least 6 characters';
-    if (_p.containsKey('u_$u')) return 'This user already exists';
-    final salt = Random.secure().nextInt(1 << 31).toString();
-    await _p.setString('u_$u', '$salt:${_hash(pw, salt)}');
-    await _p.setString('session', u);
-    user = u;
-    return null;
-  }
-
-  Future<String?> login(String name, String pw) async {
-    final u = name.trim().toLowerCase();
-    final s = _p.getString('u_$u');
-    if (s == null) return 'Unknown user. Create an account first.';
-    final parts = s.split(':');
-    if (_hash(pw, parts[0]) != parts[1]) return 'Wrong password';
-    await _p.setString('session', u);
-    user = u;
-    return null;
+  Future<bool> login(String username, String pinOrPassword) async {
+    final cleanUser = username.trim();
+    if (cleanUser.isEmpty || pinOrPassword.trim().length < 4) {
+      return false;
+    }
+    currentUser = cleanUser;
+    isAuthenticated = true;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_prefsAuthUserKey, currentUser);
+    notifyListeners();
+    return true;
   }
 
   Future<void> logout() async {
-    await _p.remove('session');
-    user = null;
-  }
-}
-
-// ---------------- App state: Bluetooth + DB + AI ----------------
-class AppState extends ChangeNotifier {
-  final auth = Auth();
-  Database? _db;
-  SharedPreferences? _prefs;
-
-  double temp = 0;
-  bool alarm = false;
-  String door = 'UNKNOWN';
-  bool connected = false, demo = false;
-  String status = 'Disconnected';
-  int limit = 30;
-  bool a1 = false, a2 = false;
-  final List<Reading> readings = [];
-  final List<LogEvent> events = [];
-
-  BluetoothConnection? _conn;
-  StreamSubscription? _sub;
-  Timer? _demoTimer;
-  String _buf = '';
-  int _tick = 0;
-
-  Future<void> init() async {
-    await auth.init();
-    _prefs = await SharedPreferences.getInstance();
-    limit = _prefs!.getInt('limit') ?? 30;
-    _db = await openDatabase(
-      p.join(await getDatabasesPath(), 'monitor.db'),
-      version: 1,
-      onCreate: (db, v) async {
-        await db.execute(
-            'CREATE TABLE readings(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, temp REAL)');
-        await db.execute(
-            'CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, type TEXT, text TEXT)');
-      },
-    );
-    final ev = await _db!.query('events', orderBy: 'ts DESC', limit: 300);
-    for (final r in ev) {
-      events.add(LogEvent(DateTime.fromMillisecondsSinceEpoch(r['ts'] as int),
-          r['type'] as String, r['text'] as String));
-    }
-    final rd = await _db!.query('readings', orderBy: 'ts DESC', limit: 120);
-    for (final r in rd.reversed) {
-      readings.add(Reading(DateTime.fromMillisecondsSinceEpoch(r['ts'] as int),
-          (r['temp'] as num).toDouble()));
-    }
-  }
-
-  void _event(String type, String text) {
-    final e = LogEvent(DateTime.now(), type, text);
-    events.insert(0, e);
-    _db?.insert('events',
-        {'ts': e.t.millisecondsSinceEpoch, 'type': type, 'text': text});
-  }
-
-  // Parses the lines your TM4C sends: TEMP:25.3 / ALARM:1 / DOOR:OPEN / SYSTEM:READY
-  void handleLine(String raw) {
-    final l = raw.trim();
-    if (l.startsWith('TEMP:')) {
-      final v = double.tryParse(l.substring(5));
-      if (v != null) {
-        temp = v;
-        final r = Reading(DateTime.now(), v);
-        readings.add(r);
-        if (readings.length > 300) readings.removeAt(0);
-        _db?.insert(
-            'readings', {'ts': r.t.millisecondsSinceEpoch, 'temp': v});
-      }
-    } else if (l.startsWith('ALARM:')) {
-      final on = l.endsWith('1');
-      if (on != alarm) {
-        alarm = on;
-        _event('ALARM', on ? 'Temperature above limit (${temp.toStringAsFixed(1)} °C)' : 'Temperature back to normal');
-      }
-    } else if (l.startsWith('DOOR:')) {
-      final d = l.substring(5);
-      if (d != door) {
-        door = d;
-        _event('DOOR', d == 'OPEN' ? 'Door opened' : 'Door closed');
-      }
-    } else if (l.startsWith('SYSTEM:')) {
-      _event('SYSTEM', 'Device ready');
-    }
+    await disconnectBluetooth();
+    isAuthenticated = false;
+    currentUser = '';
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_prefsAuthUserKey);
     notifyListeners();
   }
 
-  // ----- Bluetooth Classic (HC-05 / HC-06 on UART1) -----
-  Future<List<BluetoothDevice>> bondedDevices() async {
-    await FlutterBluetoothSerial.instance.requestEnable();
-    return FlutterBluetoothSerial.instance.getBondedDevices();
+  Future<void> updateSettings({required double tempLimitC, required String apiUrl}) async {
+    temperatureLimitC = tempLimitC;
+    cloudApiUrl = apiUrl.trim();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_prefsLimitKey, temperatureLimitC);
+    await prefs.setString(_prefsApiUrlKey, cloudApiUrl);
+    notifyListeners();
   }
 
-  Future<void> connect(BluetoothDevice d) async {
-    stopDemo();
-    status = 'Connecting...';
-    notifyListeners();
+  Future<void> requestPermissionsAndLoadDevices() async {
+    await [
+      Permission.bluetoothConnect,
+      Permission.bluetoothScan,
+      Permission.locationWhenInUse,
+    ].request();
+
     try {
-      _conn = await BluetoothConnection.toAddress(d.address);
-      connected = true;
-      status = 'Connected to ${d.name ?? d.address}';
-      _sub = _conn!.input!.listen((Uint8List data) {
-        _buf += utf8.decode(data, allowMalformed: true);
-        int i;
-        while ((i = _buf.indexOf('\n')) >= 0) {
-          handleLine(_buf.substring(0, i));
-          _buf = _buf.substring(i + 1);
-        }
-      }, onDone: () {
-        connected = false;
-        status = 'Disconnected';
-        notifyListeners();
-      });
-      send('LIMIT:$limit');
+      final bonded = await FlutterBluetoothSerial.instance.getBondedDevices();
+      pairedDevices
+        ..clear()
+        ..addAll(bonded);
     } catch (e) {
-      connected = false;
-      status = 'Connection failed';
+      ingestLine('ERR:BLUETOOTH_LIST:${e.toString()}');
     }
     notifyListeners();
   }
 
-  Future<void> send(String cmd) async {
-    if (!connected || _conn == null) return;
-    _conn!.output.add(Uint8List.fromList(utf8.encode('$cmd\n')));
-    await _conn!.output.allSent;
+  Future<void> connectToDevice(BluetoothDevice device) async {
+    if (isConnecting) return;
+    isConnecting = true;
+    notifyListeners();
+
+    try {
+      await disconnectBluetooth();
+      final conn = await BluetoothConnection.toAddress(device.address);
+      _connection = conn;
+      isConnected = true;
+      connectedDeviceName = device.name ?? 'HC-05 / Tiva UART';
+      connectedDeviceAddress = device.address;
+
+      _inputSub = conn.input?.listen(
+        (Uint8List data) {
+          _rxBuffer += utf8.decode(data, allowMalformed: true);
+          while (_rxBuffer.contains('\n')) {
+            final idx = _rxBuffer.indexOf('\n');
+            final line = _rxBuffer.substring(0, idx).trim();
+            _rxBuffer = _rxBuffer.substring(idx + 1);
+            if (line.isNotEmpty) {
+              ingestLine(line);
+            }
+          }
+        },
+        onDone: () {
+          isConnected = false;
+          notifyListeners();
+        },
+        onError: (err) {
+          ingestLine('ERR:STREAM:$err');
+          isConnected = false;
+          notifyListeners();
+        },
+      );
+    } catch (e) {
+      ingestLine('ERR:CONNECT:$e');
+      isConnected = false;
+    } finally {
+      isConnecting = false;
+      notifyListeners();
+    }
   }
 
-  Future<void> disconnect() async {
-    await _sub?.cancel();
-    await _conn?.finish();
-    _conn = null;
-    connected = false;
-    status = 'Disconnected';
+  Future<void> disconnectBluetooth() async {
+    await _inputSub?.cancel();
+    _inputSub = null;
+    await _connection?.close();
+    _connection = null;
+    isConnected = false;
     notifyListeners();
   }
 
-  // ----- Demo mode (simulates the board so you can test without hardware) -----
-  void startDemo() {
-    disconnect();
-    demo = true;
-    status = 'Demo mode';
-    final rnd = Random();
-    _demoTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      _tick++;
-      final t = 26 + 7 * sin(_tick / 25) + rnd.nextDouble() * 0.6;
-      handleLine('TEMP:${t.toStringAsFixed(1)}');
-      final lim = limit.toDouble();
-      if (t > lim && !alarm) handleLine('ALARM:1');
-      if (t + 0.5 <= lim && alarm) handleLine('ALARM:0');
-      if (_tick % 15 == 0) handleLine(door == 'OPEN' ? 'DOOR:CLOSED' : 'DOOR:OPEN');
-    });
+  Future<void> sendCommand(String cmd) async {
+    final normalized = cmd.endsWith('\n') ? cmd : '$cmd\n';
+    if (_connection != null && isConnected) {
+      _connection!.output.add(utf8.encode(normalized));
+      await _connection!.output.allSent;
+    }
+    ingestLine('TX:$cmd');
+  }
+
+  /// Parses lines emitted by your C firmware:
+  /// - SYSTEM:READY
+  /// - TEMP:25.4
+  /// - ALARM:1 / ALARM:0
+  /// - DOOR:OPEN / DOOR:CLOSED
+  void ingestLine(String rawLine) {
+    final line = rawLine.trim();
+    if (line.isEmpty) return;
+
+    double? parsedTemp;
+    bool? parsedAlarm;
+    String? parsedDoor;
+
+    if (line == 'SYSTEM:READY') {
+      systemStatus = 'SYSTEM:READY (1ms SysTick Active)';
+    } else if (line.startsWith('TEMP:')) {
+      final valStr = line.substring(5).trim();
+      final val = double.tryParse(valStr);
+      if (val != null) {
+        parsedTemp = val;
+        latestTemperatureC = val;
+      }
+    } else if (line == 'ALARM:1') {
+      parsedAlarm = true;
+      alarmActive = true;
+    } else if (line == 'ALARM:0') {
+      parsedAlarm = false;
+      alarmActive = false;
+    } else if (line == 'DOOR:OPEN') {
+      parsedDoor = 'OPEN';
+      doorState = 'OPEN';
+    } else if (line == 'DOOR:CLOSED') {
+      parsedDoor = 'CLOSED';
+      doorState = 'CLOSED';
+    }
+
+    final reading = TelemetryReading(
+      timestamp: DateTime.now(),
+      temperatureC: parsedTemp,
+      alarmActive: parsedAlarm,
+      doorState: parsedDoor,
+      rawLine: line,
+    );
+
+    history.insert(0, reading);
+    if (history.length > 250) {
+      history.removeRange(250, history.length);
+    }
+
+    _persistHistory();
+    if (cloudApiUrl.isNotEmpty) {
+      unawaited(_syncToCloudApi(reading));
+    }
     notifyListeners();
   }
 
-  void stopDemo() {
-    _demoTimer?.cancel();
-    _demoTimer = null;
-    if (demo) status = 'Disconnected';
-    demo = false;
-    notifyListeners();
+  Future<void> _persistHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    final encoded = history.take(100).map((e) => jsonEncode(e.toJson())).toList();
+    await prefs.setStringList(_prefsHistoryKey, encoded);
   }
 
-  Future<void> setLimit(int v) async {
-    limit = v;
-    await _prefs?.setInt('limit', v);
-    send('LIMIT:$v');
-    notifyListeners();
+  Future<void> _syncToCloudApi(TelemetryReading reading) async {
+    try {
+      final uri = Uri.tryParse(cloudApiUrl);
+      if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) return;
+      await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'device': 'tiva-smart-monitor',
+              'operator': currentUser,
+              ...reading.toJson(),
+            }),
+          )
+          .timeout(const Duration(seconds: 4));
+    } catch (_) {
+      // Offline / unreachable endpoint should never crash local monitoring
+    }
   }
 
-  void setAppliance(int n, bool on) {
-    if (n == 1) a1 = on; else a2 = on;
-    send('APP$n:${on ? 1 : 0}');
-    notifyListeners();
-  }
+  /// On-device AI heuristic & linear-trend diagnostic engine
+  AiDiagnosticReport runAiDiagnostics() {
+    final temps = history
+        .where((e) => e.temperatureC != null)
+        .map((e) => e.temperatureC!)
+        .toList()
+        .reversed
+        .toList();
 
-  Future<void> clearHistory() async {
-    events.clear();
-    readings.clear();
-    await _db?.delete('events');
-    await _db?.delete('readings');
-    notifyListeners();
-  }
+    final recentDoorEvents = history.where((e) => e.doorState != null).take(15).toList();
+    final doorOpenCount = recentDoorEvents.where((e) => e.doorState == 'OPEN').length;
 
-  // ----- On-device AI: trend regression, time-to-alarm prediction, anomaly checks -----
-  List<Insight> insights() {
-    if (readings.length < 10) {
-      return [
-        Insight('Collecting data',
-            'At least 10 readings are needed (about 10 seconds). Connect the device or enable demo mode.',
-            Icons.hourglass_top, 0)
-      ];
-    }
-    final out = <Insight>[];
-    final r = readings.length > 60 ? readings.sublist(readings.length - 60) : readings;
-    final n = r.length;
-    final ys = r.map((e) => e.v).toList();
-    final mx = (n - 1) / 2;
-    final my = ys.reduce((a, b) => a + b) / n;
-    double num = 0, den = 0, sq = 0;
-    for (var i = 0; i < n; i++) {
-      num += (i - mx) * (ys[i] - my);
-      den += (i - mx) * (i - mx);
-      sq += (ys[i] - my) * (ys[i] - my);
-    }
-    final slopeMin = den == 0 ? 0.0 : (num / den) * 60; // °C per minute (1 sample ≈ 1 s)
-    final sd = sqrt(sq / n);
-
-    if (slopeMin.abs() < 0.2) {
-      out.add(Insight('Stable temperature',
-          'Average ${my.toStringAsFixed(1)} °C, almost no change over the last minute.',
-          Icons.thermostat, 0));
-    } else {
-      out.add(Insight(slopeMin > 0 ? 'Temperature rising' : 'Temperature falling',
-          'Changing about ${slopeMin.abs().toStringAsFixed(1)} °C per minute.',
-          slopeMin > 0 ? Icons.trending_up : Icons.trending_down, 0));
-    }
-    if (slopeMin > 0.2 && temp < limit) {
-      final mins = (limit - temp) / slopeMin;
-      out.add(Insight('Alarm prediction',
-          'At this rate the ${limit} °C limit is reached in about ${mins.toStringAsFixed(1)} minutes.',
-          Icons.timer, mins < 5 ? 2 : 1));
-    }
-    if (n >= 2 && (ys.last - ys[n - 2]).abs() > 3) {
-      out.add(Insight('Sudden jump',
-          'The last reading changed by more than 3 °C in one second. Check the sensor wiring.',
-          Icons.bolt, 1));
-    }
-    if (sd > 3) {
-      out.add(Insight('Unstable readings',
-          'High variation (σ = ${sd.toStringAsFixed(1)} °C). The sensor may be noisy or the environment is changing fast.',
-          Icons.ssid_chart, 1));
-    }
-    if (door == 'OPEN') {
-      final last = events.where((e) => e.type == 'DOOR').firstOrNull;
-      if (last != null && DateTime.now().difference(last.t).inSeconds > 120) {
-        out.add(Insight('Door left open',
-            'Open for ${DateTime.now().difference(last.t).inMinutes} minutes. This can cause temperature loss.',
-            Icons.meeting_room, 2));
+    double currentT = latestTemperatureC ?? 24.0;
+    double slopePerSample = 0.0;
+    if (temps.length >= 3) {
+      final n = math.min(temps.length, 10);
+      final slice = temps.sublist(temps.length - n);
+      double sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
+      for (int i = 0; i < n; i++) {
+        sumX += i;
+        sumY += slice[i];
+        sumXY += i * slice[i];
+        sumXX += i * i;
+      }
+      final denom = (n * sumXX - sumX * sumX);
+      if (denom != 0) {
+        slopePerSample = (n * sumXY - sumX * sumY) / denom;
       }
     }
-    final since = DateTime.now().subtract(const Duration(hours: 24));
-    final alarms = events.where((e) => e.type == 'ALARM' && e.text.startsWith('Temperature above') && e.t.isAfter(since)).length;
-    out.add(Insight('Last 24 hours',
-        '$alarms alarm(s) recorded. Highest recent reading: ${ys.reduce(max).toStringAsFixed(1)} °C.',
-        Icons.insights, alarms > 3 ? 1 : 0));
-    return out;
+
+    final predictedNext = currentT + slopePerSample * 5.0;
+    final recommendations = <String>[];
+    String risk = 'NORMAL';
+
+    if (alarmActive || currentT > temperatureLimitC) {
+      risk = 'CRITICAL';
+      recommendations.add('Temperature exceeded ${temperatureLimitC.toStringAsFixed(1)}°C limit (PF1 Red LED active).');
+      recommendations.add('Verify cooling/actuator output and wait for >=0.5°C hysteresis drop to clear alarm.');
+    } else if (predictedNext > temperatureLimitC - 0.5 || slopePerSample > 0.25) {
+      risk = 'WARNING';
+      recommendations.add('AI trend predicts temperature rising toward ${predictedNext.toStringAsFixed(1)}°C.');
+      recommendations.add('Check airflow or thermal load before crossing the alarm threshold.');
+    } else {
+      recommendations.add('Thermal profile is stable within safe operating bounds.');
+    }
+
+    if (doorState == 'OPEN') {
+      if (risk == 'NORMAL') risk = 'WARNING';
+      recommendations.add('Door is currently OPEN (PF2 Blue LED OFF after 30ms debounce). Close door to stabilize enclosure.');
+    }
+    if (doorOpenCount >= 5) {
+      recommendations.add('Frequent door openings detected ($doorOpenCount recent transitions); check latch/sensor debounce.');
+    }
+
+    final summary =
+        'Current: ${currentT.toStringAsFixed(1)}°C | AI 5-step forecast: ${predictedNext.toStringAsFixed(1)}°C | Door: $doorState';
+
+    return AiDiagnosticReport(
+      riskLevel: risk,
+      summary: summary,
+      predictedTempNextMin: predictedNext,
+      recommendations: recommendations,
+    );
+  }
+
+  void simulateSampleTelemetry() {
+    final demoLines = [
+      'SYSTEM:READY',
+      'TEMP:27.8',
+      'DOOR:CLOSED',
+      'TEMP:31.2',
+      'ALARM:1',
+      'DOOR:OPEN',
+    ];
+    final nextIdx = history.length % demoLines.length;
+    ingestLine(demoLines[nextIdx]);
   }
 }

@@ -1,176 +1,96 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_bluetooth_serial/flutter_bluetooth_serial.dart';
-import 'package:http/http.dart' as http;
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-class TelemetryReading {
-  final DateTime timestamp;
-  final double? temperatureC;
-  final bool? alarmActive;
-  final String? doorState; // 'OPEN' or 'CLOSED'
-  final String rawLine;
+/// One saved door event, stamped with the phone's clock.
+class DoorEvent {
+  final DateTime time;
+  final bool opened;
+  DoorEvent({required this.time, required this.opened});
 
-  TelemetryReading({
-    required this.timestamp,
-    this.temperatureC,
-    this.alarmActive,
-    this.doorState,
-    required this.rawLine,
-  });
+  Map<String, dynamic> toJson() => {'t': time.toIso8601String(), 'o': opened};
 
-  Map<String, dynamic> toJson() => {
-        'timestamp': timestamp.toIso8601String(),
-        'temperatureC': temperatureC,
-        'alarmActive': alarmActive,
-        'doorState': doorState,
-        'rawLine': rawLine,
-      };
-
-  factory TelemetryReading.fromJson(Map<String, dynamic> json) => TelemetryReading(
-        timestamp: DateTime.tryParse(json['timestamp'] ?? '') ?? DateTime.now(),
-        temperatureC: (json['temperatureC'] as num?)?.toDouble(),
-        alarmActive: json['alarmActive'] as bool?,
-        doorState: json['doorState'] as String?,
-        rawLine: json['rawLine'] as String? ?? '',
+  factory DoorEvent.fromJson(Map<String, dynamic> j) => DoorEvent(
+        time: DateTime.tryParse(j['t'] ?? '') ?? DateTime.now(),
+        opened: j['o'] == true,
       );
 }
 
-class AiDiagnosticReport {
-  final String riskLevel; // 'NORMAL', 'WARNING', 'CRITICAL'
-  final String summary;
-  final double predictedTempNextMin;
-  final List<String> recommendations;
-
-  AiDiagnosticReport({
-    required this.riskLevel,
-    required this.summary,
-    required this.predictedTempNextMin,
-    required this.recommendations,
-  });
-}
-
-class SmartMonitorController extends ChangeNotifier {
-  static const _prefsHistoryKey = 'smart_monitor_history_v1';
-  static const _prefsLimitKey = 'smart_monitor_temp_limit_v1';
-  static const _prefsApiUrlKey = 'smart_monitor_api_url_v1';
-  static const _prefsAuthUserKey = 'smart_monitor_auth_user_v1';
+class SmartHomeController extends ChangeNotifier {
+  static const _prefsLimitKey = 'smart_home_temp_limit_v2';
+  static const _prefsDoorLogKey = 'smart_home_door_log_v2';
 
   BluetoothConnection? _connection;
   StreamSubscription<Uint8List>? _inputSub;
   String _rxBuffer = '';
 
-  bool isAuthenticated = false;
-  String currentUser = '';
+  // Connection
   bool isConnecting = false;
   bool isConnected = false;
   String? connectedDeviceName;
   String? connectedDeviceAddress;
-  String systemStatus = 'WAITING FOR SYSTEM:READY';
-
-  double? latestTemperatureC;
-  bool alarmActive = false;
-  String doorState = 'UNKNOWN';
-  double temperatureLimitC = 30.0;
-  String cloudApiUrl = '';
-
-  final List<TelemetryReading> history = [];
   final List<BluetoothDevice> pairedDevices = [];
+
+  // Live state
+  double? temperatureC;
+  DateTime? temperatureTime;
+  bool alarmActive = false;
+  int temperatureLimit = 30;
+  bool lampOn = false;
+  bool plugOn = false;
+  String doorState = 'UNKNOWN'; // OPEN / CLOSED / UNKNOWN
+
+  final List<DoorEvent> doorLog = []; // newest first
+
+  bool get overLimit =>
+      alarmActive || (temperatureC != null && temperatureC! > temperatureLimit);
 
   Future<void> initialize() async {
     final prefs = await SharedPreferences.getInstance();
-    currentUser = prefs.getString(_prefsAuthUserKey) ?? '';
-    isAuthenticated = currentUser.isNotEmpty;
-    temperatureLimitC = prefs.getDouble(_prefsLimitKey) ?? 30.0;
-    cloudApiUrl = prefs.getString(_prefsApiUrlKey) ?? '';
-
-    final rawList = prefs.getStringList(_prefsHistoryKey) ?? [];
-    history
-      ..clear()
-      ..addAll(
-        rawList.map((item) {
-          try {
-            return TelemetryReading.fromJson(jsonDecode(item) as Map<String, dynamic>);
-          } catch (_) {
-            return TelemetryReading(
-              timestamp: DateTime.now(),
-              rawLine: item,
-            );
-          }
-        }),
-      );
-    for (final item in history.reversed) {
-      if (item.temperatureC != null) {
-        latestTemperatureC = item.temperatureC;
-        break;
-      }
+    temperatureLimit = prefs.getInt(_prefsLimitKey) ?? 30;
+    final raw = prefs.getStringList(_prefsDoorLogKey) ?? [];
+    for (final s in raw) {
+      try {
+        doorLog.add(DoorEvent.fromJson(jsonDecode(s) as Map<String, dynamic>));
+      } catch (_) {}
+    }
+    if (doorLog.isNotEmpty) {
+      doorState = doorLog.first.opened ? 'OPEN' : 'CLOSED';
     }
     notifyListeners();
   }
 
-  Future<bool> login(String username, String pinOrPassword) async {
-    final cleanUser = username.trim();
-    if (cleanUser.isEmpty || pinOrPassword.trim().length < 4) {
-      return false;
-    }
-    currentUser = cleanUser;
-    isAuthenticated = true;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_prefsAuthUserKey, currentUser);
-    notifyListeners();
-    return true;
-  }
+  // ---------------- Bluetooth ----------------
 
-  Future<void> logout() async {
-    await disconnectBluetooth();
-    isAuthenticated = false;
-    currentUser = '';
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_prefsAuthUserKey);
-    notifyListeners();
-  }
-
-  Future<void> updateSettings({required double tempLimitC, required String apiUrl}) async {
-    temperatureLimitC = tempLimitC;
-    cloudApiUrl = apiUrl.trim();
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setDouble(_prefsLimitKey, temperatureLimitC);
-    await prefs.setString(_prefsApiUrlKey, cloudApiUrl);
-    notifyListeners();
-  }
-
-  Future<void> requestPermissionsAndLoadDevices() async {
+  Future<void> loadPairedDevices() async {
     await [
       Permission.bluetoothConnect,
       Permission.bluetoothScan,
       Permission.locationWhenInUse,
     ].request();
-
     try {
       final bonded = await FlutterBluetoothSerial.instance.getBondedDevices();
       pairedDevices
         ..clear()
         ..addAll(bonded);
-    } catch (e) {
-      ingestLine('ERR:BLUETOOTH_LIST:${e.toString()}');
-    }
+    } catch (_) {}
     notifyListeners();
   }
 
-  Future<void> connectToDevice(BluetoothDevice device) async {
-    if (isConnecting) return;
+  /// Returns null on success, or an error message.
+  Future<String?> connectToDevice(BluetoothDevice device) async {
+    if (isConnecting) return null;
     isConnecting = true;
     notifyListeners();
-
     try {
       await disconnectBluetooth();
       final conn = await BluetoothConnection.toAddress(device.address);
       _connection = conn;
       isConnected = true;
-      connectedDeviceName = device.name ?? 'HC-05 / Tiva UART';
+      connectedDeviceName = device.name ?? 'HC-05';
       connectedDeviceAddress = device.address;
 
       _inputSub = conn.input?.listen(
@@ -180,24 +100,25 @@ class SmartMonitorController extends ChangeNotifier {
             final idx = _rxBuffer.indexOf('\n');
             final line = _rxBuffer.substring(0, idx).trim();
             _rxBuffer = _rxBuffer.substring(idx + 1);
-            if (line.isNotEmpty) {
-              ingestLine(line);
-            }
+            if (line.isNotEmpty) ingestLine(line);
           }
         },
         onDone: () {
           isConnected = false;
           notifyListeners();
         },
-        onError: (err) {
-          ingestLine('ERR:STREAM:$err');
+        onError: (_) {
           isConnected = false;
           notifyListeners();
         },
       );
+
+      // Sync lamp / plug / door with the board's real state.
+      await sendCommand('STATUS?');
+      return null;
     } catch (e) {
-      ingestLine('ERR:CONNECT:$e');
       isConnected = false;
+      return 'Could not connect to ${device.name ?? device.address}';
     } finally {
       isConnecting = false;
       notifyListeners();
@@ -207,178 +128,96 @@ class SmartMonitorController extends ChangeNotifier {
   Future<void> disconnectBluetooth() async {
     await _inputSub?.cancel();
     _inputSub = null;
-    await _connection?.close();
+    try {
+      await _connection?.close();
+    } catch (_) {}
     _connection = null;
     isConnected = false;
     notifyListeners();
   }
 
   Future<void> sendCommand(String cmd) async {
-    final normalized = cmd.endsWith('\n') ? cmd : '$cmd\n';
-    if (_connection != null && isConnected) {
-      _connection!.output.add(utf8.encode(normalized));
-      await _connection!.output.allSent;
-    }
-    ingestLine('TX:$cmd');
+    if (_connection == null || !isConnected) return;
+    _connection!.output.add(utf8.encode('$cmd\n'));
+    await _connection!.output.allSent;
   }
 
-  /// Parses lines emitted by your C firmware:
-  /// - SYSTEM:READY
-  /// - TEMP:25.4
-  /// - ALARM:1 / ALARM:0
-  /// - DOOR:OPEN / DOOR:CLOSED
+  // ---------------- Controls ----------------
+
+  Future<void> setLamp(bool on) async {
+    lampOn = on; // optimistic; ACK:LAMP:x confirms
+    notifyListeners();
+    await sendCommand(on ? 'LAMP:1' : 'LAMP:0');
+  }
+
+  Future<void> setPlug(bool on) async {
+    plugOn = on;
+    notifyListeners();
+    await sendCommand(on ? 'PLUG:1' : 'PLUG:0');
+  }
+
+  Future<void> setLimit(int value) async {
+    temperatureLimit = value;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_prefsLimitKey, value);
+    notifyListeners();
+    await sendCommand('LIMIT:$value');
+  }
+
+  Future<void> clearDoorLog() async {
+    doorLog.clear();
+    await _persistDoorLog();
+    notifyListeners();
+  }
+
+  // ---------------- Incoming protocol ----------------
+
   void ingestLine(String rawLine) {
-    final line = rawLine.trim();
+    var line = rawLine.trim();
     if (line.isEmpty) return;
 
-    double? parsedTemp;
-    bool? parsedAlarm;
-    String? parsedDoor;
+    // ACK:LAMP:1 and the STATUS? reply LAMP:1 carry the same information.
+    if (line.startsWith('ACK:')) line = line.substring(4);
 
-    if (line == 'SYSTEM:READY') {
-      systemStatus = 'SYSTEM:READY (1ms SysTick Active)';
-    } else if (line.startsWith('TEMP:')) {
-      final valStr = line.substring(5).trim();
-      final val = double.tryParse(valStr);
-      if (val != null) {
-        parsedTemp = val;
-        latestTemperatureC = val;
+    if (line.startsWith('TEMP:')) {
+      final v = double.tryParse(line.substring(5).trim());
+      if (v != null) {
+        temperatureC = v;
+        temperatureTime = DateTime.now();
       }
     } else if (line == 'ALARM:1') {
-      parsedAlarm = true;
       alarmActive = true;
     } else if (line == 'ALARM:0') {
-      parsedAlarm = false;
       alarmActive = false;
-    } else if (line == 'DOOR:OPEN') {
-      parsedDoor = 'OPEN';
-      doorState = 'OPEN';
-    } else if (line == 'DOOR:CLOSED') {
-      parsedDoor = 'CLOSED';
-      doorState = 'CLOSED';
-    }
-
-    final reading = TelemetryReading(
-      timestamp: DateTime.now(),
-      temperatureC: parsedTemp,
-      alarmActive: parsedAlarm,
-      doorState: parsedDoor,
-      rawLine: line,
-    );
-
-    history.insert(0, reading);
-    if (history.length > 250) {
-      history.removeRange(250, history.length);
-    }
-
-    _persistHistory();
-    if (cloudApiUrl.isNotEmpty) {
-      unawaited(_syncToCloudApi(reading));
+    } else if (line == 'LAMP:1' || line == 'LAMP:0') {
+      lampOn = line.endsWith('1');
+    } else if (line == 'PLUG:1' || line == 'PLUG:0') {
+      plugOn = line.endsWith('1');
+    } else if (line.startsWith('LIMIT:')) {
+      final v = int.tryParse(line.substring(6).trim());
+      if (v != null) {
+        temperatureLimit = v;
+        SharedPreferences.getInstance().then((p) => p.setInt(_prefsLimitKey, v));
+      }
+    } else if (line == 'DOOR:OPEN' || line == 'DOOR:CLOSED') {
+      final opened = line == 'DOOR:OPEN';
+      final newState = opened ? 'OPEN' : 'CLOSED';
+      // Log only real changes, so the STATUS? reply does not add duplicates.
+      if (newState != doorState) {
+        doorState = newState;
+        doorLog.insert(0, DoorEvent(time: DateTime.now(), opened: opened));
+        if (doorLog.length > 500) doorLog.removeRange(500, doorLog.length);
+        _persistDoorLog();
+      }
     }
     notifyListeners();
   }
 
-  Future<void> _persistHistory() async {
+  Future<void> _persistDoorLog() async {
     final prefs = await SharedPreferences.getInstance();
-    final encoded = history.take(100).map((e) => jsonEncode(e.toJson())).toList();
-    await prefs.setStringList(_prefsHistoryKey, encoded);
-  }
-
-  Future<void> _syncToCloudApi(TelemetryReading reading) async {
-    try {
-      final uri = Uri.tryParse(cloudApiUrl);
-      if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) return;
-      await http
-          .post(
-            uri,
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'device': 'tiva-smart-monitor',
-              'operator': currentUser,
-              ...reading.toJson(),
-            }),
-          )
-          .timeout(const Duration(seconds: 4));
-    } catch (_) {
-      // Offline / unreachable endpoint should never crash local monitoring
-    }
-  }
-
-  /// On-device AI heuristic & linear-trend diagnostic engine
-  AiDiagnosticReport runAiDiagnostics() {
-    final temps = history
-        .where((e) => e.temperatureC != null)
-        .map((e) => e.temperatureC!)
-        .toList()
-        .reversed
-        .toList();
-
-    final recentDoorEvents = history.where((e) => e.doorState != null).take(15).toList();
-    final doorOpenCount = recentDoorEvents.where((e) => e.doorState == 'OPEN').length;
-
-    double currentT = latestTemperatureC ?? 24.0;
-    double slopePerSample = 0.0;
-    if (temps.length >= 3) {
-      final n = math.min(temps.length, 10);
-      final slice = temps.sublist(temps.length - n);
-      double sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
-      for (int i = 0; i < n; i++) {
-        sumX += i;
-        sumY += slice[i];
-        sumXY += i * slice[i];
-        sumXX += i * i;
-      }
-      final denom = (n * sumXX - sumX * sumX);
-      if (denom != 0) {
-        slopePerSample = (n * sumXY - sumX * sumY) / denom;
-      }
-    }
-
-    final predictedNext = currentT + slopePerSample * 5.0;
-    final recommendations = <String>[];
-    String risk = 'NORMAL';
-
-    if (alarmActive || currentT > temperatureLimitC) {
-      risk = 'CRITICAL';
-      recommendations.add('Temperature exceeded ${temperatureLimitC.toStringAsFixed(1)}°C limit (PF1 Red LED active).');
-      recommendations.add('Verify cooling/actuator output and wait for >=0.5°C hysteresis drop to clear alarm.');
-    } else if (predictedNext > temperatureLimitC - 0.5 || slopePerSample > 0.25) {
-      risk = 'WARNING';
-      recommendations.add('AI trend predicts temperature rising toward ${predictedNext.toStringAsFixed(1)}°C.');
-      recommendations.add('Check airflow or thermal load before crossing the alarm threshold.');
-    } else {
-      recommendations.add('Thermal profile is stable within safe operating bounds.');
-    }
-
-    if (doorState == 'OPEN') {
-      if (risk == 'NORMAL') risk = 'WARNING';
-      recommendations.add('Door is currently OPEN (PF2 Blue LED OFF after 30ms debounce). Close door to stabilize enclosure.');
-    }
-    if (doorOpenCount >= 5) {
-      recommendations.add('Frequent door openings detected ($doorOpenCount recent transitions); check latch/sensor debounce.');
-    }
-
-    final summary =
-        'Current: ${currentT.toStringAsFixed(1)}°C | AI 5-step forecast: ${predictedNext.toStringAsFixed(1)}°C | Door: $doorState';
-
-    return AiDiagnosticReport(
-      riskLevel: risk,
-      summary: summary,
-      predictedTempNextMin: predictedNext,
-      recommendations: recommendations,
+    await prefs.setStringList(
+      _prefsDoorLogKey,
+      doorLog.map((e) => jsonEncode(e.toJson())).toList(),
     );
-  }
-
-  void simulateSampleTelemetry() {
-    final demoLines = [
-      'SYSTEM:READY',
-      'TEMP:27.8',
-      'DOOR:CLOSED',
-      'TEMP:31.2',
-      'ALARM:1',
-      'DOOR:OPEN',
-    ];
-    final nextIdx = history.length % demoLines.length;
-    ingestLine(demoLines[nextIdx]);
   }
 }

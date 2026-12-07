@@ -1,446 +1,796 @@
 import 'package:flutter/material.dart';
 import 'services.dart';
 
-class LoginScreen extends StatefulWidget {
-  final SmartMonitorController controller;
-  const LoginScreen({super.key, required this.controller});
+// ---------- Palette (taken from the mockup) ----------
+const kBg = Color(0xFFF4F7FC);
+const kNavy = Color(0xFF0B1F44);
+const kBlue = Color(0xFF0A63E0);
+const kMuted = Color(0xFF6B778C);
+const kGreen = Color(0xFF1FC463);
+const kGreenSoft = Color(0xFFE6F8EE);
+const kRed = Color(0xFFE53935);
+const kOrangeSoft = Color(0xFFFFEBD0);
+const kOrangeBorder = Color(0xFFF5B35A);
+const kOrangeDark = Color(0xFF8A3B00);
 
-  @override
-  State<LoginScreen> createState() => _LoginScreenState();
+String formatTime(DateTime t) {
+  final h = t.hour % 12 == 0 ? 12 : t.hour % 12;
+  final m = t.minute.toString().padLeft(2, '0');
+  return '$h:$m ${t.hour >= 12 ? 'PM' : 'AM'}';
 }
 
-class _LoginScreenState extends State<LoginScreen> {
-  final _userCtrl = TextEditingController(text: 'engineer');
-  final _pinCtrl = TextEditingController(text: '1234');
-  String? _errorText;
-  bool _submitting = false;
+String formatDateTime(DateTime t) {
+  final now = DateTime.now();
+  final sameDay = t.year == now.year && t.month == now.month && t.day == now.day;
+  if (sameDay) return formatTime(t);
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return '${months[t.month - 1]} ${t.day}, ${formatTime(t)}';
+}
 
-  Future<void> _handleLogin() async {
-    setState(() {
-      _submitting = true;
-      _errorText = null;
-    });
-    final ok = await widget.controller.login(_userCtrl.text, _pinCtrl.text);
-    if (!mounted) return;
-    setState(() => _submitting = false);
-    if (!ok) {
-      setState(() => _errorText = 'Enter an operator name and at least a 4-character PIN/passcode.');
-    }
+String updatedText(DateTime? t) {
+  if (t == null) return 'Waiting for data';
+  final s = DateTime.now().difference(t).inSeconds;
+  if (s < 5) return 'Updated just now';
+  if (s < 60) return 'Updated ${s}s ago';
+  return 'Updated ${s ~/ 60} min ago';
+}
+
+class _CardBox extends StatelessWidget {
+  final Widget child;
+  final Color color;
+  final Color? borderColor;
+  final EdgeInsets padding;
+  const _CardBox({
+    required this.child,
+    this.color = Colors.white,
+    this.borderColor,
+    this.padding = const EdgeInsets.all(16),
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: padding,
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(20),
+        border: borderColor == null ? null : Border.all(color: borderColor!, width: 1.2),
+        boxShadow: const [
+          BoxShadow(color: Color(0x120B1F44), blurRadius: 14, offset: Offset(0, 4)),
+        ],
+      ),
+      child: child,
+    );
+  }
+}
+
+class _VDivider extends StatelessWidget {
+  final double height;
+  const _VDivider({this.height = 48});
+  @override
+  Widget build(BuildContext context) =>
+      Container(width: 1, height: height, color: const Color(0xFFE3E8F0));
+}
+
+class HomeScreen extends StatefulWidget {
+  final SmartHomeController controller;
+  const HomeScreen({super.key, required this.controller});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  SmartHomeController get c => widget.controller;
+
+  void _snack(String msg) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  bool _requireConnection() {
+    if (c.isConnected) return true;
+    _snack('Connect to your HC-05 first');
+    return false;
+  }
+
+  Future<void> _openDevicePicker() async {
+    c.loadPairedDevices();
+    await showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => AnimatedBuilder(
+        animation: c,
+        builder: (ctx, _) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text('Select your HC-05 device',
+                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: kNavy)),
+                    ),
+                    IconButton(onPressed: c.loadPairedDevices, icon: const Icon(Icons.refresh, color: kBlue)),
+                  ],
+                ),
+                if (c.pairedDevices.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 20),
+                    child: Text(
+                      'No paired devices found. Pair the HC-05 in Android Bluetooth settings first (PIN 1234 or 0000).',
+                      style: TextStyle(color: kMuted),
+                    ),
+                  )
+                else
+                  ...c.pairedDevices.map(
+                    (d) => ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.bluetooth, color: kBlue),
+                      title: Text(d.name ?? 'Unknown device',
+                          style: const TextStyle(fontWeight: FontWeight.w600, color: kNavy)),
+                      subtitle: Text(d.address),
+                      onTap: () async {
+                        Navigator.of(ctx).pop();
+                        final err = await c.connectToDevice(d);
+                        if (err != null && mounted) _snack(err);
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _editLimit() async {
+    final ctrl = TextEditingController(text: c.temperatureLimit.toString());
+    String? error;
+    final value = await showDialog<int>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: const Text('Alert limit', style: TextStyle(color: kNavy, fontWeight: FontWeight.w700)),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            decoration: InputDecoration(
+              suffixText: '°C',
+              errorText: error,
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            FilledButton(
+              onPressed: () {
+                final v = int.tryParse(ctrl.text.trim());
+                if (v == null || v < 0 || v > 100) {
+                  setLocal(() => error = 'Enter a whole number from 0 to 100');
+                  return;
+                }
+                Navigator.pop(ctx, v);
+              },
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (value == null) return;
+    await c.setLimit(value);
+    if (!c.isConnected) _snack('Saved in the app. It is sent to the board once connected.');
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Card(
-                elevation: 3,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      const Icon(Icons.sensors, size: 52, color: Colors.teal),
-                      const SizedBox(height: 12),
-                      Text(
-                        'Smart Monitor AI',
-                        textAlign: TextAlign.center,
-                        style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 6),
-                      const Text(
-                        'Real-Time Temperature Alarm & Debounced Door Console',
-                        textAlign: TextAlign.center,
-                      ),
-                      const SizedBox(height: 24),
-                      TextField(
-                        controller: _userCtrl,
-                        decoration: const InputDecoration(
-                          labelText: 'Operator Username',
-                          prefixIcon: Icon(Icons.person_outline),
-                          border: OutlineInputBorder(),
-                        ),
-                      ),
-                      const SizedBox(height: 14),
-                      TextField(
-                        controller: _pinCtrl,
-                        obscureText: true,
-                        decoration: const InputDecoration(
-                          labelText: 'Access PIN / Passcode',
-                          prefixIcon: Icon(Icons.lock_outline),
-                          border: OutlineInputBorder(),
-                        ),
-                      ),
-                      if (_errorText != null) ...[
-                        const SizedBox(height: 12),
-                        Text(_errorText!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
-                      ],
-                      const SizedBox(height: 20),
-                      FilledButton.icon(
-                        onPressed: _submitting ? null : _handleLogin,
-                        icon: const Icon(Icons.login),
-                        label: Text(_submitting ? 'Signing in...' : 'Sign In'),
-                      ),
-                    ],
+        child: AnimatedBuilder(
+          animation: c,
+          builder: (context, _) => ListView(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+            children: [
+              _header(),
+              const SizedBox(height: 14),
+              _bluetoothCard(),
+              if (c.overLimit) ...[
+                const SizedBox(height: 14),
+                _alertBanner(),
+              ],
+              const SizedBox(height: 14),
+              _temperatureCard(),
+              const SizedBox(height: 14),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: _applianceCard(
+                      title: 'Living room lamp',
+                      icon: Icons.light_rounded,
+                      activeIconColor: const Color(0xFFF5B800),
+                      on: c.lampOn,
+                      onChanged: (v) {
+                        if (_requireConnection()) c.setLamp(v);
+                      },
+                    ),
                   ),
-                ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: _applianceCard(
+                      title: 'Power plug',
+                      icon: Icons.power_rounded,
+                      activeIconColor: kBlue,
+                      on: c.plugOn,
+                      onChanged: (v) {
+                        if (_requireConnection()) c.setPlug(v);
+                      },
+                    ),
+                  ),
+                ],
               ),
-            ),
+              const SizedBox(height: 14),
+              _doorCard(),
+              const SizedBox(height: 14),
+              _doorActivityCard(),
+            ],
           ),
         ),
       ),
     );
   }
-}
 
-class DashboardScreen extends StatelessWidget {
-  final SmartMonitorController controller;
-  final VoidCallback onOpenAiTab;
-
-  const DashboardScreen({
-    super.key,
-    required this.controller,
-    required this.onOpenAiTab,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final tempText = controller.latestTemperatureC != null
-        ? '${controller.latestTemperatureC!.toStringAsFixed(1)} °C'
-        : '--.- °C';
-    final overLimit = (controller.latestTemperatureC ?? 0) > controller.temperatureLimitC || controller.alarmActive;
-
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final isWide = constraints.maxWidth >= 650;
-        final cards = [
-          _MetricCard(
-            title: 'Temperature',
-            value: tempText,
-            subtitle: 'Limit: ${controller.temperatureLimitC.toStringAsFixed(1)} °C (0.5°C hyst.)',
-            icon: Icons.thermostat,
-            accentColor: overLimit ? Colors.red : Colors.teal,
+  // ---------- Header ----------
+  Widget _header() {
+    return Row(
+      children: [
+        const Icon(Icons.home_rounded, size: 52, color: kBlue),
+        const SizedBox(width: 12),
+        const Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Smart Home',
+                  style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800, color: kNavy)),
+              Text('Home control & monitoring', style: TextStyle(fontSize: 15, color: kMuted)),
+            ],
           ),
-          _MetricCard(
-            title: 'Alarm State',
-            value: controller.alarmActive ? 'ALARM:1 (PF1)' : 'ALARM:0 (PF3)',
-            subtitle: controller.alarmActive ? 'Threshold exceeded' : 'Normal thermal state',
-            icon: Icons.warning_amber_rounded,
-            accentColor: controller.alarmActive ? Colors.red : Colors.green,
-          ),
-          _MetricCard(
-            title: 'Door Sensor (30ms)',
-            value: controller.doorState,
-            subtitle: controller.doorState == 'OPEN' ? 'PF2 Blue LED OFF' : 'PF2 Blue LED ON',
-            icon: controller.doorState == 'OPEN' ? Icons.door_front_door_outlined : Icons.door_front_door,
-            accentColor: controller.doorState == 'OPEN' ? Colors.orange : Colors.blue,
-          ),
-        ];
+        ),
+      ],
+    );
+  }
 
-        return ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            Card(
-              color: Theme.of(context).colorScheme.primaryContainer,
-              child: ListTile(
-                leading: Icon(
-                  controller.isConnected ? Icons.bluetooth_connected : Icons.bluetooth_disabled,
-                ),
-                title: Text(controller.systemStatus),
-                subtitle: Text(
-                  controller.isConnected
-                      ? 'Connected to ${controller.connectedDeviceName ?? "Device"}'
-                      : 'Bluetooth disconnected — use Devices tab or test with sample frame',
-                ),
-                trailing: Wrap(
-                  spacing: 8,
+  // ---------- Bluetooth ----------
+  Widget _bluetoothCard() {
+    final connected = c.isConnected;
+    return _CardBox(
+      child: Row(
+        children: [
+          Container(
+            width: 56,
+            height: 56,
+            decoration: BoxDecoration(
+              color: const Color(0xFFDCEBFB),
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: const Icon(Icons.bluetooth, color: kBlue, size: 30),
+          ),
+          const SizedBox(width: 12),
+          const _VDivider(),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Bluetooth',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: kNavy)),
+                const SizedBox(height: 4),
+                Row(
                   children: [
-                    IconButton(
-                      tooltip: 'Inject test telemetry frame',
-                      onPressed: controller.simulateSampleTelemetry,
-                      icon: const Icon(Icons.science),
+                    Container(
+                      width: 10,
+                      height: 10,
+                      decoration: BoxDecoration(
+                        color: connected ? kGreen : kRed,
+                        shape: BoxShape.circle,
+                      ),
                     ),
-                    FilledButton.tonal(
-                      onPressed: onOpenAiTab,
-                      child: const Text('AI Insights'),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        connected
+                            ? (c.connectedDeviceName ?? 'Connected')
+                            : (c.isConnecting ? 'Connecting...' : 'Not connected'),
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 14, color: kNavy),
+                      ),
                     ),
                   ],
                 ),
-              ),
+              ],
             ),
-            const SizedBox(height: 16),
-            if (isWide)
-              Row(
-                children: cards
-                    .map((c) => Expanded(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 6), child: c)))
-                    .toList(),
-              )
-            else
-              ...cards.map((c) => Padding(padding: const EdgeInsets.only(bottom: 12), child: c)),
-            const SizedBox(height: 16),
-            Text('Recent Telemetry & UART Log', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
-            if (controller.history.isEmpty)
-              const Card(
-                child: Padding(
-                  padding: EdgeInsets.all(20),
-                  child: Text('No telemetry packets received yet.'),
+          ),
+          const SizedBox(width: 8),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              SizedBox(
+                height: 40,
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: connected ? const Color(0xFFE8EEF8) : kBlue,
+                    foregroundColor: connected ? kNavy : Colors.white,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                  ),
+                  onPressed: c.isConnecting
+                      ? null
+                      : (connected ? c.disconnectBluetooth : _openDevicePicker),
+                  icon: const Icon(Icons.bluetooth, size: 18),
+                  label: Text(connected ? 'Disconnect' : 'Connect device',
+                      style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
                 ),
-              )
-            else
-              ...controller.history.take(12).map(
-                    (r) => AnimatedContainer(
-                      duration: const Duration(milliseconds: 250),
-                      margin: const EdgeInsets.only(bottom: 8),
-                      child: Card(
-                        child: ListTile(
-                          leading: const Icon(Icons.data_object),
-                          title: Text(r.rawLine, style: const TextStyle(fontFamily: 'monospace')),
-                          subtitle: Text(r.timestamp.toLocal().toString()),
-                        ),
+              ),
+              const SizedBox(height: 4),
+              Text(connected ? 'HC-05 linked' : 'Select your HC-05 device',
+                  style: const TextStyle(fontSize: 10.5, color: kMuted)),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---------- Alert ----------
+  Widget _alertBanner() {
+    return _CardBox(
+      color: kOrangeSoft,
+      borderColor: kOrangeBorder,
+      child: const Row(
+        children: [
+          Icon(Icons.warning_rounded, color: Color(0xFFF58A07), size: 44),
+          SizedBox(width: 12),
+          _VDivider(height: 44),
+          SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('TEMPERATURE ALERT',
+                    style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, color: kOrangeDark)),
+                SizedBox(height: 2),
+                Text('Room temperature is above your set limit',
+                    style: TextStyle(fontSize: 14.5, color: kNavy)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---------- Temperature ----------
+  Widget _temperatureCard() {
+    final t = c.temperatureC;
+    final over = c.overLimit;
+    return _CardBox(
+      child: Column(
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Padding(
+                padding: EdgeInsets.only(top: 6),
+                child: Icon(Icons.thermostat_rounded, size: 46, color: kRed),
+              ),
+              const SizedBox(width: 8),
+              const _VDivider(height: 78),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        t == null ? '--.- °C' : '${t.toStringAsFixed(1)} °C',
+                        style: const TextStyle(fontSize: 40, fontWeight: FontWeight.w800, color: kNavy),
                       ),
                     ),
+                    const Text('Room temperature', style: TextStyle(fontSize: 15, color: kNavy)),
+                    Text(updatedText(c.temperatureTime),
+                        style: const TextStyle(fontSize: 13, color: kMuted)),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              GestureDetector(
+                onTap: _editLimit,
+                child: Container(
+                  width: 112,
+                  padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFEEF1F7),
+                    borderRadius: BorderRadius.circular(14),
                   ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Expanded(
+                            child: Text('Alert limit', style: TextStyle(fontSize: 12.5, color: kMuted)),
+                          ),
+                          const Icon(Icons.edit_outlined, size: 18, color: kBlue),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text('${c.temperatureLimit} °C',
+                          style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: kNavy)),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          _TemperatureGauge(temperature: t, limit: c.temperatureLimit, over: over),
+        ],
+      ),
+    );
+  }
+
+  // ---------- Lamp / plug ----------
+  Widget _applianceCard({
+    required String title,
+    required IconData icon,
+    required Color activeIconColor,
+    required bool on,
+    required ValueChanged<bool> onChanged,
+  }) {
+    return _CardBox(
+      color: on ? kGreenSoft : Colors.white,
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 34, color: on ? activeIconColor : kNavy),
+              const Spacer(),
+              Switch(
+                value: on,
+                onChanged: onChanged,
+                activeColor: Colors.white,
+                activeTrackColor: kGreen,
+                inactiveThumbColor: Colors.white,
+                inactiveTrackColor: const Color(0xFFB4BDCB),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(title,
+              style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700, color: kNavy)),
+          const SizedBox(height: 6),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+            decoration: BoxDecoration(
+              color: on ? kGreen : const Color(0xFF8793A6),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(on ? 'ON' : 'OFF',
+                style: const TextStyle(
+                    color: Colors.white, fontWeight: FontWeight.w800, fontSize: 14)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---------- Door ----------
+  Widget _doorCard() {
+    final state = c.doorState;
+    final open = state == 'OPEN';
+    final unknown = state == 'UNKNOWN';
+    final color = unknown ? kMuted : (open ? const Color(0xFFF58A07) : kGreen);
+    final soft = unknown
+        ? const Color(0xFFEEF1F7)
+        : (open ? kOrangeSoft : kGreenSoft);
+    return _CardBox(
+      child: Row(
+        children: [
+          Icon(open ? Icons.meeting_room_outlined : Icons.door_front_door_outlined,
+              size: 42, color: kNavy),
+          const SizedBox(width: 14),
+          const _VDivider(height: 52),
+          const SizedBox(width: 14),
+          const Text('Front door',
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: kNavy)),
+          const Spacer(),
+          Container(
+            width: 14,
+            height: 14,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            decoration: BoxDecoration(color: soft, borderRadius: BorderRadius.circular(12)),
+            child: Text(unknown ? 'UNKNOWN' : state,
+                style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    color: unknown ? kMuted : (open ? kOrangeDark : const Color(0xFF0B6B35)))),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---------- Door activity ----------
+  Widget _doorActivityCard() {
+    final events = c.doorLog.take(3).toList();
+    return _CardBox(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.format_list_bulleted_rounded, color: kNavy, size: 30),
+              const SizedBox(width: 12),
+              const Expanded(
+                child: Text('Door activity',
+                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: kNavy)),
+              ),
+              InkWell(
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => DoorLogScreen(controller: c)),
+                ),
+                child: const Row(
+                  children: [
+                    Text('View all',
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: kBlue)),
+                    Icon(Icons.chevron_right_rounded, color: kBlue),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const Divider(height: 22, color: Color(0xFFE3E8F0)),
+          if (events.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 10),
+              child: Text('No door activity yet', style: TextStyle(color: kMuted, fontSize: 15)),
+            )
+          else
+            for (int i = 0; i < events.length; i++) ...[
+              _DoorEventRow(event: events[i]),
+              if (i != events.length - 1) const Divider(height: 18, color: Color(0xFFE3E8F0)),
+            ],
+        ],
+      ),
+    );
+  }
+}
+
+class _DoorEventRow extends StatelessWidget {
+  final DoorEvent event;
+  const _DoorEventRow({required this.event});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        const Icon(Icons.access_time_rounded, color: kMuted, size: 28),
+        const SizedBox(width: 14),
+        Expanded(
+          child: Text(event.opened ? 'Door opened' : 'Door closed',
+              style: const TextStyle(fontSize: 18, color: kNavy)),
+        ),
+        Text(formatDateTime(event.time), style: const TextStyle(fontSize: 16, color: kMuted)),
+      ],
+    );
+  }
+}
+
+// ---------- Full door log ----------
+class DoorLogScreen extends StatelessWidget {
+  final SmartHomeController controller;
+  const DoorLogScreen({super.key, required this.controller});
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (context, _) => Scaffold(
+        appBar: AppBar(
+          backgroundColor: kBg,
+          foregroundColor: kNavy,
+          elevation: 0,
+          title: const Text('Door activity', style: TextStyle(fontWeight: FontWeight.w800)),
+          actions: [
+            if (controller.doorLog.isNotEmpty)
+              IconButton(
+                tooltip: 'Clear log',
+                icon: const Icon(Icons.delete_outline),
+                onPressed: () async {
+                  final ok = await showDialog<bool>(
+                    context: context,
+                    builder: (ctx) => AlertDialog(
+                      title: const Text('Clear door log?'),
+                      actions: [
+                        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+                        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Clear')),
+                      ],
+                    ),
+                  );
+                  if (ok == true) controller.clearDoorLog();
+                },
+              ),
           ],
+        ),
+        body: controller.doorLog.isEmpty
+            ? const Center(child: Text('No door activity yet', style: TextStyle(color: kMuted)))
+            : ListView.separated(
+                padding: const EdgeInsets.all(16),
+                itemCount: controller.doorLog.length,
+                separatorBuilder: (_, __) => const SizedBox(height: 10),
+                itemBuilder: (_, i) => _CardBox(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                  child: _DoorEventRow(event: controller.doorLog[i]),
+                ),
+              ),
+      ),
+    );
+  }
+}
+
+// ---------- Gauge ----------
+class _TemperatureGauge extends StatelessWidget {
+  final double? temperature;
+  final int limit;
+  final bool over;
+  const _TemperatureGauge({required this.temperature, required this.limit, required this.over});
+
+  static const double minT = 10, maxT = 50;
+
+  double _pos(double v) => ((v - minT) / (maxT - minT)).clamp(0.0, 1.0).toDouble();
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, box) {
+        final w = box.maxWidth;
+        const bubbleW = 72.0;
+        final limitX = _pos(limit.toDouble()) * w;
+        final tempX = temperature == null ? null : _pos(temperature!) * w;
+
+        return SizedBox(
+          height: 78,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              // limit label
+              Positioned(
+                left: (limitX - 30).clamp(0.0, w - 60).toDouble(),
+                top: 0,
+                width: 60,
+                child: Text('$limit °C',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 14, color: kNavy)),
+              ),
+              // temperature bubble
+              if (tempX != null) ...[
+                Positioned(
+                  left: (tempX - bubbleW / 2).clamp(0.0, w - bubbleW).toDouble(),
+                  top: -2,
+                  width: bubbleW,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    decoration: BoxDecoration(
+                      color: over ? kRed : kGreen,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text('${temperature!.toStringAsFixed(1)} °C',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            color: Colors.white, fontWeight: FontWeight.w800, fontSize: 14)),
+                  ),
+                ),
+                Positioned(
+                  left: tempX - 6,
+                  top: 26,
+                  child: CustomPaint(
+                    size: const Size(12, 7),
+                    painter: _TrianglePainter(over ? kRed : kGreen),
+                  ),
+                ),
+              ],
+              // gradient bar
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 34,
+                child: Container(
+                  height: 14,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(8),
+                    gradient: const LinearGradient(colors: [
+                      Color(0xFF3CCB9B),
+                      Color(0xFFA5D63F),
+                      Color(0xFFF7C21B),
+                      Color(0xFFF58A2C),
+                      Color(0xFFE53935),
+                    ]),
+                  ),
+                ),
+              ),
+              // dashed limit line
+              Positioned(
+                left: limitX - 1,
+                top: 20,
+                child: CustomPaint(size: const Size(2, 38), painter: _DashedLinePainter()),
+              ),
+              // scale labels
+              const Positioned(
+                left: 0,
+                bottom: 0,
+                child: Text('10 °C', style: TextStyle(fontSize: 11, color: kMuted)),
+              ),
+              const Positioned(
+                right: 0,
+                bottom: 0,
+                child: Text('50 °C', style: TextStyle(fontSize: 11, color: kMuted)),
+              ),
+            ],
+          ),
         );
       },
     );
   }
 }
 
-class _MetricCard extends StatelessWidget {
-  final String title;
-  final String value;
-  final String subtitle;
-  final IconData icon;
-  final Color accentColor;
-
-  const _MetricCard({
-    required this.title,
-    required this.value,
-    required this.subtitle,
-    required this.icon,
-    required this.accentColor,
-  });
+class _TrianglePainter extends CustomPainter {
+  final Color color;
+  _TrianglePainter(this.color);
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()
+      ..moveTo(0, 0)
+      ..lineTo(size.width, 0)
+      ..lineTo(size.width / 2, size.height)
+      ..close();
+    canvas.drawPath(path, Paint()..color = color);
+  }
 
   @override
-  Widget build(BuildContext context) {
-    return Card(
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(icon, color: accentColor),
-                const SizedBox(width: 8),
-                Text(title, style: Theme.of(context).textTheme.titleSmall),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Text(
-              value,
-              style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                    fontWeight: FontWeight.bold,
-                    color: accentColor,
-                  ),
-            ),
-            const SizedBox(height: 4),
-            Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
-          ],
-        ),
-      ),
-    );
-  }
+  bool shouldRepaint(covariant _TrianglePainter old) => old.color != color;
 }
 
-class AiDiagnosticsScreen extends StatelessWidget {
-  final SmartMonitorController controller;
-  const AiDiagnosticsScreen({super.key, required this.controller});
-
+class _DashedLinePainter extends CustomPainter {
   @override
-  Widget build(BuildContext context) {
-    final report = controller.runAiDiagnostics();
-    final color = report.riskLevel == 'CRITICAL'
-        ? Colors.red
-        : report.riskLevel == 'WARNING'
-            ? Colors.orange
-            : Colors.green;
-
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        Card(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-          child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(Icons.auto_awesome, color: color),
-                    const SizedBox(width: 8),
-                    Text(
-                      'AI Risk Level: ${report.riskLevel}',
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(color: color, fontWeight: FontWeight.bold),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Text(report.summary),
-                const Divider(height: 24),
-                Text('Recommendations', style: Theme.of(context).textTheme.titleMedium),
-                const SizedBox(height: 8),
-                ...report.recommendations.map(
-                  (rec) => Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Icon(Icons.check_circle_outline, size: 20),
-                        const SizedBox(width: 8),
-                        Expanded(child: Text(rec)),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class DevicesAndSettingsScreen extends StatefulWidget {
-  final SmartMonitorController controller;
-  const DevicesAndSettingsScreen({super.key, required this.controller});
-
-  @override
-  State<DevicesAndSettingsScreen> createState() => _DevicesAndSettingsScreenState();
-}
-
-class _DevicesAndSettingsScreenState extends State<DevicesAndSettingsScreen> {
-  late final TextEditingController _limitCtrl;
-  late final TextEditingController _apiCtrl;
-
-  @override
-  void initState() {
-    super.initState();
-    _limitCtrl = TextEditingController(text: widget.controller.temperatureLimitC.toStringAsFixed(1));
-    _apiCtrl = TextEditingController(text: widget.controller.cloudApiUrl);
-    widget.controller.requestPermissionsAndLoadDevices();
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = kNavy
+      ..strokeWidth = 2;
+    double y = 0;
+    while (y < size.height) {
+      canvas.drawLine(Offset(1, y), Offset(1, y + 4), paint);
+      y += 7;
+    }
   }
 
   @override
-  void dispose() {
-    _limitCtrl.dispose();
-    _apiCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _saveConfig() async {
-    final parsedLimit = double.tryParse(_limitCtrl.text.trim()) ?? widget.controller.temperatureLimitC;
-    await widget.controller.updateSettings(tempLimitC: parsedLimit, apiUrl: _apiCtrl.text);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved threshold & API settings')));
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text('Threshold & Cloud API Sync', style: Theme.of(context).textTheme.titleMedium),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _limitCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: const InputDecoration(
-                    labelText: 'Alarm Temperature Limit (°C)',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _apiCtrl,
-                  keyboardType: TextInputType.url,
-                  decoration: const InputDecoration(
-                    labelText: 'Optional Telemetry POST Endpoint URL',
-                    hintText: 'https://example.com/api/telemetry',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                FilledButton.icon(
-                  onPressed: _saveConfig,
-                  icon: const Icon(Icons.save),
-                  label: const Text('Save Configuration'),
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 16),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text('Paired Bluetooth Devices', style: Theme.of(context).textTheme.titleMedium),
-            IconButton(
-              onPressed: widget.controller.requestPermissionsAndLoadDevices,
-              icon: const Icon(Icons.refresh),
-            ),
-          ],
-        ),
-        if (widget.controller.pairedDevices.isEmpty)
-          const Card(
-            child: Padding(
-              padding: EdgeInsets.all(16),
-              child: Text('No paired Bluetooth devices found. Pair your HC-05 / Bluetooth module in Android settings first.'),
-            ),
-          )
-        else
-          ...widget.controller.pairedDevices.map(
-            (dev) => Card(
-              child: ListTile(
-                leading: const Icon(Icons.bluetooth),
-                title: Text(dev.name ?? 'Unknown Device'),
-                subtitle: Text(dev.address),
-                trailing: widget.controller.isConnected && widget.controller.connectedDeviceAddress == dev.address
-                    ? FilledButton.tonal(
-                        onPressed: widget.controller.disconnectBluetooth,
-                        child: const Text('Disconnect'),
-                      )
-                    : FilledButton(
-                        onPressed: widget.controller.isConnecting ? null : () => widget.controller.connectToDevice(dev),
-                        child: Text(widget.controller.isConnecting ? 'Connecting...' : 'Connect'),
-                      ),
-              ),
-            ),
-          ),
-        const SizedBox(height: 16),
-        OutlinedButton.icon(
-          onPressed: widget.controller.logout,
-          icon: const Icon(Icons.logout),
-          label: Text('Sign Out (${widget.controller.currentUser})'),
-        ),
-      ],
-    );
-  }
+  bool shouldRepaint(covariant CustomPainter old) => false;
 }
